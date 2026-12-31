@@ -1,0 +1,5 @@
+id	class	reads
+GID1A_test	reads	4587
+GID1A_test	indel_reads_skipped	52
+GID1A_test	wildtype_reads	4157
+GID1A_test	variant_reads_counted	378

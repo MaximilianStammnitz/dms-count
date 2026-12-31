@@ -16,4 +16,11 @@ mkdir -p out
 cmp out/variant_counts.tsv expected.variant_counts.tsv
 cmp out/variant_counts_stdin.tsv expected.variant_counts.tsv
 cmp out/columns.tsv expected.columns.tsv
+# read tally and wildtype-read coverage; the count table is unchanged by them
+"$DMS_COUNT" --bam GID1A_test.bam --fasta GID1A.fasta --reading_frame 352-1383 \
+    --base_qual 40 --min_flank 2 --skip_indel_reads --tally out/tally.tsv --wt_cov out/wt_cov.tsv \
+    --id GID1A_test --columns out/columns_wt.tsv --out out/variant_counts_wt.tsv
+cmp out/variant_counts_wt.tsv expected.variant_counts.tsv
+cmp out/tally.tsv expected.tally.tsv
+cmp out/wt_cov.tsv expected.wt_cov.tsv
 echo "OK: output identical to the expected tables"

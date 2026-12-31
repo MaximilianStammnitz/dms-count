@@ -23,8 +23,13 @@
  *
  * build: gcc -O2 -o dms_count dms_count.c -I<htslib> <htslib>/libhts.a -lz -lbz2 -llzma -lpthread -lm
  * usage: dms_count --bam in.bam --fasta ref.fa --reading_frame 352-1383 [--base_qual 40] [--min_flank 2] [--skip_indel_reads]
- *                  [--threads N] [--columns variant_counts_columns.tsv] --id SAMPLE --out out.tsv
+ *                  [--tally tally.tsv] [--wt_cov wt_cov.tsv] [--threads N] [--columns variant_counts_columns.tsv]
+ *                  --id SAMPLE --out out.tsv
  *        dms_count --version
+ *   --tally     reads per class: reads aligned to the reference, indel reads skipped (--skip_indel_reads),
+ *               wildtype reads (no counted variant) and reads with a counted variant, one row per class
+ *   --wt_cov    per reference base of the ORF: the coverage of all reads and of the wildtype reads alone
+ *               (no counted variant), the exposure of a single-nucleotide variant to sequencing errors
  * The column sheet (--columns, default variant_counts_columns.tsv in the working directory) is the one the
  * Nextflow module publishes next to the count table.
  */
@@ -38,7 +43,7 @@
 #include "htslib/hts.h"
 #include "htslib/thread_pool.h"
 
-#define DMS_COUNT_VERSION "0.2.0"
+#define DMS_COUNT_VERSION "0.2.1"
 #define die(...) do { fprintf(stderr, "ERROR: " __VA_ARGS__); fprintf(stderr, "\n"); exit(1); } while (0)
 
 /* ---------- genetic code (standard table 1), with Biopython's handling of IUPAC-ambiguous codons:
@@ -144,18 +149,21 @@ typedef struct { int ref_pos, read_idx, alt_qual, codon_idx, pos_in_codon; char 
 
 int main(int argc, char **argv) {
     const char *bam_path = NULL, *fasta = NULL, *rf = NULL, *id = "sample", *out = NULL, *columns = "variant_counts_columns.tsv";
+    const char *tally_path = NULL, *wt_cov_path = NULL;
     int base_qual = 40, min_flank = 2, threads = 1, skip_indel = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--skip_indel_reads")) { skip_indel = 1; continue; }
         if (!strcmp(argv[i], "--version")) { printf("dms_count %s (htslib %s)\n", DMS_COUNT_VERSION, hts_version()); return 0; }
         if (!strcmp(argv[i], "--columns")) { columns = argv[++i]; continue; }
+        if (!strcmp(argv[i], "--tally")) { tally_path = argv[++i]; continue; }
+        if (!strcmp(argv[i], "--wt_cov")) { wt_cov_path = argv[++i]; continue; }
         if (!strcmp(argv[i], "--bam")) bam_path = argv[++i]; else if (!strcmp(argv[i], "--fasta")) fasta = argv[++i];
         else if (!strcmp(argv[i], "--reading_frame")) rf = argv[++i]; else if (!strcmp(argv[i], "--base_qual")) base_qual = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--min_flank")) min_flank = atoi(argv[++i]); else if (!strcmp(argv[i], "--threads")) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--id")) id = argv[++i]; else if (!strcmp(argv[i], "--out")) out = argv[++i];
         else if (!strcmp(argv[i], "--batch_size")) ++i; else die("unknown option %s", argv[i]);
     }
-    if (!bam_path || !fasta || !rf || !out) die("usage: dms_count --bam in.bam --fasta ref.fa --reading_frame A-B [--base_qual Q] [--min_flank F] [--skip_indel_reads] [--threads N] [--columns variant_counts_columns.tsv] --id ID --out out.tsv | --version");
+    if (!bam_path || !fasta || !rf || !out) die("usage: dms_count --bam in.bam --fasta ref.fa --reading_frame A-B [--base_qual Q] [--min_flank F] [--skip_indel_reads] [--tally tally.tsv] [--wt_cov wt_cov.tsv] [--threads N] [--columns variant_counts_columns.tsv] --id ID --out out.tsv | --version");
     int o1, o2; if (sscanf(rf, "%d-%d", &o1, &o2) != 2) die("bad --reading_frame %s", rf);
     const int orf_start = o1 - 1, orf_end = o2 - 1;          /* 0-based inclusive, as in the template */
     const int region_len = orf_end - orf_start + 1;
@@ -176,6 +184,13 @@ int main(int argc, char **argv) {
     int tid_ref = sam_hdr_name2tid(hdr, ref_name);
 
     int64_t *cov = calloc(region_len, sizeof(int64_t));
+    /* --wt_cov: the per-base coverage of the wildtype reads alone (reads without a counted variant). A
+       sequencing error at base j makes a false single-nucleotide variant only on such a read; on a read
+       that carries another variant it makes a double. So e_j x wt_cov_j are the false reads of SNV j. */
+    int64_t *wt_cov = calloc(region_len, sizeof(int64_t));
+    int *rcov = malloc((size_t)(region_len > 0 ? region_len : 1) * sizeof(int)); int nrcov = 0;
+    int64_t n_aligned = 0, n_indel_skipped = 0, n_wildtype = 0;
+    #define WT_ADD() do { n_wildtype++; if (wt_cov_path) for (int i_ = 0; i_ < nrcov; i_++) wt_cov[rcov[i_]]++; } while (0)
     pairmap_t spans; pm_init(&spans);
     table_t table; table_init(&table);
     bam1_t *b = bam_init1();
@@ -188,6 +203,7 @@ int main(int argc, char **argv) {
         const uint16_t flag = b->core.flag;
         if (flag & BAM_FUNMAP) continue;
         if (b->core.tid != tid_ref) continue;
+        n_aligned++;
         const int qlen = b->core.l_qseq; const uint8_t *qual = bam_get_qual(b); const uint8_t *seq = bam_get_seq(b);
         const uint32_t *cigar = bam_get_cigar(b); const int ncig = b->core.n_cigar;
         const int rs = (int)b->core.pos;
@@ -196,7 +212,7 @@ int main(int argc, char **argv) {
         if (skip_indel) {
             int has = 0;
             for (int k = 0; k < ncig; k++) { int op = bam_cigar_op(cigar[k]); if (op == BAM_CINS || op == BAM_CDEL || op == BAM_CREF_SKIP) { has = 1; break; } }
-            if (has) continue;
+            if (has) { n_indel_skipped++; continue; }
         }
 
         /* ---- usable interval of the read, for the joint coverage: its aligned block (soft clips removed)
@@ -218,6 +234,7 @@ int main(int argc, char **argv) {
         }
 
         /* ---- coverage ---- */
+        nrcov = 0;
         if (min_flank > 0) {
             if (qlen > 0 && qual[0] != 0xff) {
                 const int lo = min_flank, hi = qlen - min_flank; int rp = rs, qp = 0;
@@ -226,7 +243,7 @@ int main(int argc, char **argv) {
                     if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
                         for (int i = 0; i < ln; i++, rp++, qp++) {
                             if (rp < orf_start || rp > orf_end) continue; if (qp < lo || qp >= hi) continue; if (qual[qp] < base_qual) continue;
-                            cov[rp - orf_start]++;
+                            cov[rp - orf_start]++; if (wt_cov_path && nrcov < region_len) rcov[nrcov++] = rp - orf_start;
                         }
                     } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) qp += ln; else if (op == BAM_CDEL || op == BAM_CREF_SKIP) rp += ln;
                 }
@@ -240,7 +257,7 @@ int main(int argc, char **argv) {
                         for (int i = 0; i < ln; i++, rp++, qp++) {
                             if (rp < orf_start || rp > orf_end) continue; if (qual[0] != 0xff && qual[qp] < base_qual) continue;
                             int nt = bam_seqi(seq, qp); if (nt != 1 && nt != 2 && nt != 4 && nt != 8) continue;   /* A C G T only */
-                            cov[rp - orf_start]++;
+                            cov[rp - orf_start]++; if (wt_cov_path && nrcov < region_len) rcov[nrcov++] = rp - orf_start;
                         }
                     } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) qp += ln; else if (op == BAM_CDEL || op == BAM_CREF_SKIP) rp += ln;
                 }
@@ -251,7 +268,7 @@ int main(int argc, char **argv) {
         if (flag & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY)) continue;
         uint8_t *mdp = bam_aux_get(b, "MD"); if (!mdp) continue;
         const char *md = bam_aux2Z(mdp); if (!md) continue;
-        { int alldig = 1; for (const char *p = md; *p; p++) if (!isdigit((unsigned char)*p)) { alldig = 0; break; } if (alldig) continue; }
+        { int alldig = 1; for (const char *p = md; *p; p++) if (!isdigit((unsigned char)*p)) { alldig = 0; break; } if (alldig) { WT_ADD(); continue; } }
         /* MD -> list of (type, ref_pos, ref_base), as parse_md */
         int nmd = 0, mdcap = 64; var_t *mdv = malloc(mdcap * sizeof(var_t)); int rp = rs;
         for (const char *p = md; *p;) {
@@ -260,7 +277,7 @@ int main(int argc, char **argv) {
             else if (isupper((unsigned char)*p)) { if (nmd == mdcap) { mdcap *= 2; mdv = realloc(mdv, mdcap * sizeof(var_t)); } mdv[nmd].ref_pos = rp; mdv[nmd].ref_base = *p; mdv[nmd].alt_base = 'X'; nmd++; rp++; p++; }
             else p++;
         }
-        if (nmd == 0) { free(mdv); continue; }
+        if (nmd == 0) { free(mdv); WT_ADD(); continue; }
         /* CIGAR walk, exactly as parse_read (only op 0 'M' carries mismatches; 'D' entries are kept but never reported) */
         int nv = 0; int brp = rs, bqp = 0, mdi = 0;
         for (int k = 0; k < ncig; k++) {
@@ -282,7 +299,7 @@ int main(int argc, char **argv) {
             /* BAM_CHARD_CLIP, BAM_CPAD, BAM_CEQUAL, BAM_CDIFF: no movement, as in the template */
         }
         free(mdv);
-        if (nv == 0) continue;
+        if (nv == 0) { WT_ADD(); continue; }
         /* filters: inside the ORF, quality, flank; D entries drop out (they are not 'X') */
         int nf = 0;
         for (int i = 0; i < nv; i++) {
@@ -292,7 +309,7 @@ int main(int argc, char **argv) {
             if (v->codon_idx < 1 || v->codon_idx > n_full) die("codon %d of read %s is outside the complete codons of the reading frame (the template raises KeyError here)", v->codon_idx, bam_get_qname(b));
             vars[nf++] = *v;
         }
-        if (nf == 0) continue;
+        if (nf == 0) { WT_ADD(); continue; }
         n_variant_reads++;
         /* base_mut, in read order (= increasing reference position) */
         sb_reset(&key);
@@ -359,6 +376,19 @@ int main(int argc, char **argv) {
         fprintf(o, "%lld\t%lld\t0\t%d\t%s\t%d\t%s\t%s\t%s\n", (long long)r->counts, (long long)c, r->varying_bases, r->base_mut, r->varying_codons, r->codon_mut, r->aa_mut, r->pos_mut);
     }
     fclose(o);
+    if (tally_path) {
+        FILE *t = fopen(tally_path, "w"); if (!t) die("cannot write %s", tally_path);
+        fprintf(t, "id\tclass\treads\n");
+        fprintf(t, "%s\treads\t%lld\n%s\tindel_reads_skipped\t%lld\n%s\twildtype_reads\t%lld\n%s\tvariant_reads_counted\t%lld\n",
+                id, (long long)n_aligned, id, (long long)n_indel_skipped, id, (long long)n_wildtype, id, (long long)n_variant_reads);
+        fclose(t);
+    }
+    if (wt_cov_path) {
+        FILE *w = fopen(wt_cov_path, "w"); if (!w) die("cannot write %s", wt_cov_path);
+        fprintf(w, "pos\tref\tcov\twt_cov\n");
+        for (int i = 0; i < region_len; i++) fprintf(w, "%d\t%c\t%lld\t%lld\n", orf_start + i + 1, ref[orf_start + i], (long long)cov[i], (long long)wt_cov[i]);
+        fclose(w);
+    }
     fprintf(stderr, "dms_count: %lld reads, %lld variant-carrying reads, %zu distinct variants\n", (long long)n_reads, (long long)n_variant_reads, table.n);
     return 0;
 }

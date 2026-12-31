@@ -51,6 +51,8 @@ dms_count --bam aligned.bam --fasta orf.fasta --reading_frame 352-1383 \
 | `--min_flank N` | 2 | ignore variants and coverage in the first and last N bases of each read; with 0, coverage counts A/C/G/T bases only and skips QC-fail and duplicate reads |
 | `--skip_indel_reads` | off | ignore reads whose alignment has an insertion, deletion or skip |
 | `--threads N` | 1 | HTSlib threads for decompressing the input |
+| `--tally FILE` | | write the reads per class: `reads` (aligned to the reference), `indel_reads_skipped` (with `--skip_indel_reads`), `wildtype_reads` (no counted variant) and `variant_reads_counted`; the last three add up to the first |
+| `--wt_cov FILE` | | write, per reference base of the reading frame, the coverage of all reads (`cov`) and of the wildtype reads alone (`wt_cov`): the exposure of a single-nucleotide variant to sequencing errors, for the false-doubles correction |
 | `--columns FILE` | `variant_counts_columns.tsv` | where to write the column descriptions |
 | `--version` | | print the version of `dms_count` and HTSlib |
 
